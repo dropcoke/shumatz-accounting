@@ -1,0 +1,424 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures for
+// a reusable family/team accounting web application template:
+//
+// Collection: config
+// Document ID: access (singleton, bootstrapped once by bootstrap owner or Admin SDK)
+// Fields:
+//   - ownerEmails: list<string> (required, 1..20 lowercase email strings, 3..254 chars each)
+//       Verified Google emails permitted to update /config/access.
+//       Must remain non-empty and retain the updating owner's email.
+//   - allowedEmails: list<string> (required, 1..20 lowercase email strings, 3..254 chars each)
+//       Verified Google emails permitted to read/write accounting data and get /config/access.
+//       Must remain non-empty and retain the updating owner's email.
+//   - updatedAt: string (optional, 0..60 chars) - ISO 8601 timestamp string of last update.
+//
+// Collection: config
+// Document ID: preferences (singleton, shared UI preferences)
+// Fields:
+//   - dismissedMergePairs: list<string> (required, 0..500 pair-key strings, e.g. 'vnd-0001:vnd-0002',
+//       total joined length <= 60000 chars)
+//   - updatedAt: string (required, 0..60 chars) - ISO 8601 timestamp string of last update.
+//
+// Collection: accounts
+// Document ID: {accountId}
+// Fields:
+//   - name: string (required, 1..60 chars) - Account display name
+//   - type: string (required, enum: 'cash' | 'bank' | 'credit' | 'emoney' | 'other')
+//   - order: int (required, 0..1000) - Sort order
+//   - active: bool (required) - Whether account is active
+//
+// Collection: categories
+// Document ID: {categoryId}
+// Fields:
+//   - name: string (required, 1..60 chars) - Category display name
+//   - kind: string (required, enum: 'expense' | 'income' | 'transfer' | 'balance')
+//   - monthlyBudget: int (required, 0..1000000000) - Monthly budget amount
+//   - order: int (required, 0..1000) - Sort order
+//
+// Collection: vendors
+// Document ID: {vendorId}
+// Fields:
+//   - name: string (required, 1..120 chars) - Normalized vendor display name
+//   - aliases: list<string> (required, 0..50 items, each string 1..120 chars) - Known name variants
+//   - defaultCategory: string (required, 0..60 chars) - Default category suggestion
+//   - defaultAccount: string (required, 0..60 chars) - Default account suggestion
+//   - order: int (required, 0..100000) - Sort order
+//
+// Collection: transactions
+// Document ID: {txId}
+// Fields:
+//   - date: string (required, format YYYY-MM-DD, matches ^[0-9]{4}-[0-9]{2}-[0-9]{2}$)
+//       Note: Regex validates format only, not calendar validity (e.g. Feb 31).
+//   - yearMonth: string (required, format YYYY-MM, matches ^[0-9]{4}-[0-9]{2}$ and == date[0:7])
+//   - vendor: string (required, 0..200 chars) - Counterparty / store name
+//   - category: string (required, 0..60 chars) - Category name
+//   - detail: string (required, 0..500 chars) - Memo / breakdown
+//   - income: int (required, -1000000000..1000000000) - Income amount
+//   - expense: int (required, -1000000000..1000000000) - Expense amount
+//   - account: string (required, 0..60 chars) - Account name
+//   - transferGroupId: string (optional, 0..100 chars) - Paired transfer group ID
+//   - sourceRow: int (optional, 0..1000000) - Original spreadsheet row number
+//   - createdBy: string (optional, 0..200 chars) - Creator identifier
+//   - updatedAt: string (optional, 0..60 chars) - ISO 8601 timestamp string
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Bootstrap Configuration
+    // ===============================================================
+
+    // TODO: Before deploying to a new Firebase project, replace with the initial owner's lowercase Google email.
+    function bootstrapOwnerEmail() {
+      return 'replace-with-owner-email@example.com';
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user has a verified email string in their auth token
+    function hasVerifiedEmail() {
+      return isAuthenticated() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string;
+    }
+
+    // Check if the caller's verified email appears in a given list (supports lowercased allowlists)
+    function emailInList(emailList) {
+      return emailList is list &&
+             (request.auth.token.email in emailList ||
+              request.auth.token.email.lower() in emailList);
+    }
+
+    // Path to the singleton access allowlist configuration document
+    function accessConfigPath() {
+      return /databases/$(database)/documents/config/access;
+    }
+
+    // Check if the caller is the verified bootstrap owner permitted to initialize /config/access
+    function isBootstrapOwner() {
+      return hasVerifiedEmail() &&
+             request.auth.token.email.lower() == bootstrapOwnerEmail();
+    }
+
+    // Check if the caller is an allowed member listed in /config/access.allowedEmails
+    function isAllowedFamilyMember() {
+      return hasVerifiedEmail() &&
+             exists(accessConfigPath()) &&
+             'allowedEmails' in get(accessConfigPath()).data &&
+             emailInList(get(accessConfigPath()).data.allowedEmails);
+    }
+
+    // Check if the caller is an existing owner in /config/access (uses resource.data, never request data)
+    function isAccessOwner() {
+      return hasVerifiedEmail() &&
+             resource != null &&
+             'ownerEmails' in resource.data &&
+             emailInList(resource.data.ownerEmails);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate lowercase email format and length
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email == email.lower() &&
+             email.matches("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$");
+    }
+
+    // Deep array element validator for email lists (indices 0..19)
+    function isValidEmailAt(items, idx) {
+      return items.size() <= idx || isValidEmail(items[idx]);
+    }
+
+    // Validate that a field is a list of valid lowercase email strings with bounded length (<= 20)
+    function isValidEmailList(items, minSize, maxSize) {
+      return items is list &&
+             items.size() >= minSize &&
+             items.size() <= maxSize &&
+             isValidEmailAt(items, 0) &&
+             isValidEmailAt(items, 1) &&
+             isValidEmailAt(items, 2) &&
+             isValidEmailAt(items, 3) &&
+             isValidEmailAt(items, 4) &&
+             isValidEmailAt(items, 5) &&
+             isValidEmailAt(items, 6) &&
+             isValidEmailAt(items, 7) &&
+             isValidEmailAt(items, 8) &&
+             isValidEmailAt(items, 9) &&
+             isValidEmailAt(items, 10) &&
+             isValidEmailAt(items, 11) &&
+             isValidEmailAt(items, 12) &&
+             isValidEmailAt(items, 13) &&
+             isValidEmailAt(items, 14) &&
+             isValidEmailAt(items, 15) &&
+             isValidEmailAt(items, 16) &&
+             isValidEmailAt(items, 17) &&
+             isValidEmailAt(items, 18) &&
+             isValidEmailAt(items, 19);
+    }
+
+    // Validate optional string field (if present, must be string within length bounds)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate optional int field (if present, must be int within numeric range)
+    function isValidOptionalInt(field, minVal, maxVal) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is int &&
+              request.resource.data[field] >= minVal &&
+              request.resource.data[field] <= maxVal);
+    }
+
+    // Validate a single vendor alias string (1..120 chars)
+    function isValidAliasString(s) {
+      return s is string && s.size() >= 1 && s.size() <= 120;
+    }
+
+    // Deep array element validator for vendor aliases
+    function isValidAliasAt(items, idx) {
+      return items.size() <= idx || isValidAliasString(items[idx]);
+    }
+
+    // Validate a chunk of 10 alias elements starting at `start` (short-circuits when list is shorter)
+    function isValidAliasRange10(items, start) {
+      return items.size() <= start ||
+             (isValidAliasAt(items, start) &&
+              isValidAliasAt(items, start + 1) &&
+              isValidAliasAt(items, start + 2) &&
+              isValidAliasAt(items, start + 3) &&
+              isValidAliasAt(items, start + 4) &&
+              isValidAliasAt(items, start + 5) &&
+              isValidAliasAt(items, start + 6) &&
+              isValidAliasAt(items, start + 7) &&
+              isValidAliasAt(items, start + 8) &&
+              isValidAliasAt(items, start + 9));
+    }
+
+    // Validate vendor aliases list (0..50 strings, each 1..120 chars, safely within CEL limits)
+    function isValidAliasList(items) {
+      return items is list &&
+             items.size() <= 50 &&
+             isValidAliasRange10(items, 0) &&
+             isValidAliasRange10(items, 10) &&
+             isValidAliasRange10(items, 20) &&
+             isValidAliasRange10(items, 30) &&
+             isValidAliasRange10(items, 40);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    // Validate /config/access document
+    function isValidAccessConfig(data) {
+      return hasOnlyAllowedFields(['ownerEmails', 'allowedEmails', 'updatedAt']) &&
+             hasRequiredFields(['ownerEmails', 'allowedEmails']) &&
+             isValidEmailList(data.ownerEmails, 1, 20) &&
+             isValidEmailList(data.allowedEmails, 1, 20) &&
+             isValidOptionalString('updatedAt', 0, 60);
+    }
+
+    // Validate a single merge-pair key string (e.g. 'vnd-0001:vnd-0002')
+    function isValidMergePairKey(key) {
+      return key is string && key.size() >= 1 && key.size() <= 120;
+    }
+
+    // Validate /config/preferences document
+    // Note: Firestore CEL has no loop construct and enforces a 1,000-expression limit,
+    // so iterating 500 items individually is not feasible. Instead, `list.join(',')`
+    // enforces that every element is a string (non-strings fail evaluation) and caps
+    // total serialized payload size in O(1) expressions, while head/tail checks validate
+    // sample element length bounds.
+    function isValidPreferences(data) {
+      return hasOnlyAllowedFields(['dismissedMergePairs', 'updatedAt']) &&
+             hasRequiredFields(['dismissedMergePairs', 'updatedAt']) &&
+             data.dismissedMergePairs is list &&
+             data.dismissedMergePairs.size() <= 500 &&
+             data.dismissedMergePairs.join(',').size() <= 60000 &&
+             (data.dismissedMergePairs.size() == 0 ||
+              (isValidMergePairKey(data.dismissedMergePairs[0]) &&
+               isValidMergePairKey(data.dismissedMergePairs[data.dismissedMergePairs.size() - 1]))) &&
+             data.updatedAt is string &&
+             data.updatedAt.size() >= 0 &&
+             data.updatedAt.size() <= 60;
+    }
+
+    // Validate /accounts/{accountId} documents
+    function isValidAccount(data) {
+      return hasOnlyAllowedFields(['name', 'type', 'order', 'active']) &&
+             hasRequiredFields(['name', 'type', 'order', 'active']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.type is string && data.type in ['cash', 'bank', 'credit', 'emoney', 'other'] &&
+             data.order is int && data.order >= 0 && data.order <= 1000 &&
+             data.active is bool;
+    }
+
+    // Validate /categories/{categoryId} documents
+    function isValidCategory(data) {
+      return hasOnlyAllowedFields(['name', 'kind', 'monthlyBudget', 'order']) &&
+             hasRequiredFields(['name', 'kind', 'monthlyBudget', 'order']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.kind is string && data.kind in ['expense', 'income', 'transfer', 'balance'] &&
+             data.monthlyBudget is int && data.monthlyBudget >= 0 && data.monthlyBudget <= 1000000000 &&
+             data.order is int && data.order >= 0 && data.order <= 1000;
+    }
+
+    // Validate /vendors/{vendorId} documents
+    function isValidVendor(data) {
+      return hasOnlyAllowedFields(['name', 'aliases', 'defaultCategory', 'defaultAccount', 'order']) &&
+             hasRequiredFields(['name', 'aliases', 'defaultCategory', 'defaultAccount', 'order']) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             isValidAliasList(data.aliases) &&
+             data.defaultCategory is string && data.defaultCategory.size() >= 0 && data.defaultCategory.size() <= 60 &&
+             data.defaultAccount is string && data.defaultAccount.size() >= 0 && data.defaultAccount.size() <= 60 &&
+             data.order is int && data.order >= 0 && data.order <= 100000;
+    }
+
+    // Validate /transactions/{txId} documents
+    function isValidTransaction(data) {
+      return hasOnlyAllowedFields([
+               'date',
+               'yearMonth',
+               'vendor',
+               'category',
+               'detail',
+               'income',
+               'expense',
+               'account',
+               'transferGroupId',
+               'sourceRow',
+               'createdBy',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields([
+               'date',
+               'yearMonth',
+               'vendor',
+               'category',
+               'detail',
+               'income',
+               'expense',
+               'account'
+             ]) &&
+             data.date is string &&
+             data.date.size() == 10 &&
+             data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+             data.yearMonth is string &&
+             data.yearMonth.size() == 7 &&
+             data.yearMonth.matches('^[0-9]{4}-[0-9]{2}$') &&
+             data.yearMonth == data.date[0:7] &&
+             data.vendor is string && data.vendor.size() >= 0 && data.vendor.size() <= 200 &&
+             data.category is string && data.category.size() >= 0 && data.category.size() <= 60 &&
+             data.detail is string && data.detail.size() >= 0 && data.detail.size() <= 500 &&
+             data.income is int && data.income >= -1000000000 && data.income <= 1000000000 &&
+             data.expense is int && data.expense >= -1000000000 && data.expense <= 1000000000 &&
+             data.account is string && data.account.size() >= 0 && data.account.size() <= 60 &&
+             isValidOptionalString('transferGroupId', 0, 100) &&
+             isValidOptionalInt('sourceRow', 0, 1000000) &&
+             isValidOptionalString('createdBy', 0, 200) &&
+             isValidOptionalString('updatedAt', 0, 60);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Access allowlist (singleton document, first-time bootstrap by verified bootstrap owner or Admin SDK)
+    match /config/access {
+      // Allowed members and the bootstrap owner can get; listing /config is denied
+      allow get: if isAllowedFamilyMember() || isBootstrapOwner();
+      allow list: if false;
+
+      // First-time creation allowed only once by the verified bootstrap owner, including themselves in both lists
+      allow create: if isBootstrapOwner() &&
+                       !exists(accessConfigPath()) &&
+                       isValidAccessConfig(request.resource.data) &&
+                       (request.auth.token.email.lower() in request.resource.data.ownerEmails) &&
+                       (request.auth.token.email.lower() in request.resource.data.allowedEmails);
+
+      // Only existing owners may update, and must retain themselves in both ownerEmails and allowedEmails
+      allow update: if isAccessOwner() &&
+                       isValidAccessConfig(request.resource.data) &&
+                       (request.auth.token.email.lower() in request.resource.data.ownerEmails) &&
+                       (request.auth.token.email.lower() in request.resource.data.allowedEmails);
+
+      // Client deletion is always denied
+      allow delete: if false;
+    }
+
+    // Shared UI preferences (singleton document; listing /config remains denied)
+    match /config/preferences {
+      allow get: if isAllowedFamilyMember();
+      allow list: if false;
+      allow create: if isAllowedFamilyMember() && isValidPreferences(request.resource.data);
+      allow update: if isAllowedFamilyMember() && isValidPreferences(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Accounts master collection
+    match /accounts/{accountId} {
+      allow read: if isAllowedFamilyMember();
+      allow create: if isAllowedFamilyMember() && isValidAccount(request.resource.data);
+      allow update: if isAllowedFamilyMember() && isValidAccount(request.resource.data);
+      allow delete: if isAllowedFamilyMember();
+    }
+
+    // Categories & monthly budgets master collection
+    match /categories/{categoryId} {
+      allow read: if isAllowedFamilyMember();
+      allow create: if isAllowedFamilyMember() && isValidCategory(request.resource.data);
+      allow update: if isAllowedFamilyMember() && isValidCategory(request.resource.data);
+      allow delete: if isAllowedFamilyMember();
+    }
+
+    // Normalized vendor master collection
+    match /vendors/{vendorId} {
+      allow read: if isAllowedFamilyMember();
+      allow create: if isAllowedFamilyMember() && isValidVendor(request.resource.data);
+      allow update: if isAllowedFamilyMember() && isValidVendor(request.resource.data);
+      allow delete: if isAllowedFamilyMember();
+    }
+
+    // Accounting transactions ledger
+    match /transactions/{txId} {
+      allow read: if isAllowedFamilyMember();
+      allow create: if isAllowedFamilyMember() && isValidTransaction(request.resource.data);
+      allow update: if isAllowedFamilyMember() && isValidTransaction(request.resource.data);
+      allow delete: if isAllowedFamilyMember();
+    }
+
+    // Default deny all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
